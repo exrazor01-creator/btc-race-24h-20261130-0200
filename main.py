@@ -38,6 +38,9 @@ sleeve phase flips are applied in a reconcile step that runs after the
 cooldown check (a fill landing on a cooldown bar flips the phase only on the
 first free bar). Everything is integer arithmetic on the bar closes the
 harness sends, so two runs on the same data produce identical orders.
+Bars are validated before they touch state: a bar missing its close (or
+with a non-positive one) is skipped, so a malformed line can never crash
+the bot or corrupt the averages.
 """
 import math
 import os
@@ -103,6 +106,27 @@ class Bot:
         self.pending = {}  # client_id -> (component, kind)
 
     # -- helpers ---------------------------------------------------------
+    def _valid_bar(self, bar):
+        """Validate one decoded bar dict before it touches any state.
+
+        The wire is trusted in practice (the shim already rejects malformed
+        lines), but a bar that lost its close -- or whose close is not a
+        positive integer -- must never crash the bot or corrupt the moving
+        averages: skip it and keep the previous state, exactly as if the
+        bar had never arrived. Returns the close as an int, or None.
+        """
+        if not isinstance(bar, dict):
+            return None
+        if bar.get("symbol") != SYMBOL:
+            return None
+        try:
+            close = int(bar["c"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if close <= 0:
+            return None
+        return close
+
     def _qty_for(self, usd_units, close):
         return -(-usd_units * 10 ** 13 // (close * QUOTE_UNIT))
 
@@ -167,11 +191,14 @@ class Bot:
     def on_batch(self, state, batch):
         c = self.c
         self._apply_fills(batch)
-        bars = [b for b in batch["bars"] if b["symbol"] == SYMBOL]
+        bars = [b for b in batch.get("bars", [])
+                if isinstance(b, dict) and b.get("symbol") == SYMBOL]
         if not bars:
             return None
-        bar = bars[0]
-        close = int(bar["c"])
+        close = self._valid_bar(bars[0])
+        if close is None:
+            # Malformed bar: skip it, keep state exactly as it was.
+            return None
         self.bar_idx += 1
 
         if self.prev_close is not None:
